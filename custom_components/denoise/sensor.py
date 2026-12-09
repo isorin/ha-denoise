@@ -1,6 +1,7 @@
 """
 Denoise sensor
 """
+import asyncio
 import datetime
 import logging
 import math
@@ -25,13 +26,15 @@ from homeassistant.const import (
     CONF_NAME,
     CONF_UNIQUE_ID,
     CONF_ENTITY_ID,
-    EVENT_HOMEASSISTANT_START,
     ATTR_UNIT_OF_MEASUREMENT,
     STATE_UNKNOWN,
     STATE_UNAVAILABLE,
     ATTR_ICON,
     ATTR_DEVICE_CLASS,
+    Platform,
+    SERVICE_RELOAD,
 )
+from homeassistant.config import async_hass_config_yaml, config_per_platform
 
 from homeassistant.core import (
     Event,
@@ -39,15 +42,20 @@ from homeassistant.core import (
     callback,
     split_entity_id
 )
+from homeassistant.exceptions import ServiceValidationError
 
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.config_validation import PLATFORM_SCHEMA
 from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.service import async_register_admin_service
+from homeassistant.helpers.start import async_at_start
 from homeassistant.util.unit_conversion import TemperatureConverter
 from homeassistant.util.unit_system import TEMPERATURE_UNITS
 
 DEFAULT_NAME = "Denoise sensor"
+DOMAIN = "denoise"
 
 CONF_AVERAGE_INTERVAL = "average_interval"
 CONF_VALUE_DELTA = "value_delta"
@@ -75,9 +83,46 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     }
 )
 
+@callback
+def _async_register_reload_service(hass):
+    """Register a reload action for the YAML Denoise sensors."""
+    if hass.services.has_service(DOMAIN, SERVICE_RELOAD):
+        return
+
+    reload_lock = asyncio.Lock()
+
+    async def async_reload(_call):
+        """Validate the new definitions, then rebuild the Denoise platforms."""
+        async with reload_lock:
+            yaml_config = await async_hass_config_yaml(hass)
+            try:
+                configs = [
+                    PLATFORM_SCHEMA(config)
+                    for platform, config in config_per_platform(
+                        yaml_config, Platform.SENSOR
+                    )
+                    if platform == DOMAIN
+                ]
+            except vol.Invalid as err:
+                raise ServiceValidationError(
+                    f"Invalid Denoise sensor configuration: {err}"
+                ) from err
+
+            sensor_component = hass.data[Platform.SENSOR]
+            for platform in async_get_platforms(hass, DOMAIN):
+                if platform.domain == Platform.SENSOR and platform.config_entry is None:
+                    await platform.async_reset()
+
+            # The sensor component selects the platform for each scan interval.
+            for config in configs:
+                await sensor_component.async_setup_platform(DOMAIN, config)
+
+    async_register_admin_service(hass, DOMAIN, SERVICE_RELOAD, async_reload)
+
 # pylint: disable=unused-argument
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
     """Set up platform."""
+    _async_register_reload_service(hass)
     name = config.get(CONF_NAME)
     unique_id = config.get(CONF_UNIQUE_ID)
     average_interval = config.get(CONF_AVERAGE_INTERVAL)
@@ -208,18 +253,19 @@ class DenoiseSensor(SensorEntity):
             if self.force_update:
                 self.async_schedule_update_ha_state(False)
 
-        # pylint: disable=unused-argument
         @callback
-        def sensor_startup(event):
+        def sensor_startup(hass):
             """Track changes and initial update"""
-            async_track_state_change_event(
-                self._hass,
-                [self._src_entity_id],
-                sensor_state_listener,
+            self.async_on_remove(
+                async_track_state_change_event(
+                    hass,
+                    [self._src_entity_id],
+                    sensor_state_listener,
+                )
             )
             sensor_state_listener(None)
 
-        self._hass.bus.async_listen_once(EVENT_HOMEASSISTANT_START, sensor_startup)
+        self.async_on_remove(async_at_start(self._hass, sensor_startup))
 
     def update(self):
         """Update the sensor state if it needed."""

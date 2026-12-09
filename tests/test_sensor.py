@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import logging
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from homeassistant.core import State
 
@@ -21,6 +21,7 @@ class DenoiseSensorTests(unittest.TestCase):
         self.hass = SimpleNamespace(
             states=self.states,
             bus=Mock(),
+            services=Mock(),
             config=SimpleNamespace(units=SimpleNamespace(temperature_unit="°C")),
         )
         self.set_source(0, 0)
@@ -86,21 +87,26 @@ class DenoiseSensorTests(unittest.TestCase):
 
     def test_source_listener_publishes_at_startup_and_on_change(self):
         sensor = self.make_sensor()
-        asyncio.run(sensor.async_added_to_hass())
-        event_type, startup = self.hass.bus.async_listen_once.call_args.args
-        self.assertEqual(event_type, denoise.EVENT_HOMEASSISTANT_START)
-
         with (
+            patch.object(denoise, "async_at_start") as at_start,
             patch.object(denoise, "async_track_state_change_event") as track,
+            patch.object(sensor, "async_on_remove") as on_remove,
             patch.object(sensor, "async_schedule_update_ha_state") as schedule,
         ):
+            asyncio.run(sensor.async_added_to_hass())
+            hass, startup = at_start.call_args.args
+            self.assertIs(hass, self.hass)
             with self.at_time(0):
-                startup(None)
+                startup(self.hass)
             hass, entity_ids, listener = track.call_args.args
             self.assertIs(hass, self.hass)
             self.assertEqual(entity_ids, [self.source_id])
             self.assertEqual(sensor.state, 0)
             schedule.assert_called_once_with(False)
+            self.assertEqual(
+                on_remove.call_args_list,
+                [call(at_start.return_value), call(track.return_value)],
+            )
 
             schedule.reset_mock()
             self.set_source(42, 1)
