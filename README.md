@@ -75,13 +75,14 @@ Replace source sensors entity IDs with your existing sensor.
 
 **average_interval**:\
   _(time) (Optional)_\
-  Averages the readings in this time window. Source updates add samples to the window.\
+  Averages the readings in this time window. Every source reading adds a sample to the window, even when its value is unchanged.\
   A fallback scan reuses any samples still in the window and uses the current source value when the window is empty.\
   _Default value: None_
 
 **update_interval**:\
   _(time) (Optional)_\
   Once this time has passed since the last publication, a different rounded value can be published regardless of `value_delta`.\
+  With `average_interval`, the time also restarts when the average is due but unchanged, so sensors whose sources update together publish together.\
   Without this option, numeric updates are driven by source readings and `value_delta`.\
   _Default value: None_
 

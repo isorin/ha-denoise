@@ -3,11 +3,12 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 import logging
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
-from homeassistant.core import State
+from homeassistant.core import CoreState, HomeAssistant, State
 
 from custom_components.denoise import sensor as denoise
 
@@ -45,6 +46,7 @@ class DenoiseSensorTests(unittest.TestCase):
             str(value),
             {"device_class": "power", "unit_of_measurement": "W"},
             last_changed=timestamp,
+            last_reported=timestamp,
             last_updated=timestamp,
         )
 
@@ -218,3 +220,91 @@ class DenoiseSensorTests(unittest.TestCase):
 
         messages = [record.getMessage() for record in logs.records]
         self.assertIn("[Test] avg_val 384.667 samples [384.0, 385.0, 385.0]", messages)
+
+    def play(self, sensor, values, every=10):
+        """Send one reading every few seconds, return the published (time, state)."""
+        published = []
+        for index, value in enumerate(values):
+            self.reading(sensor, value, index * every)
+            if sensor.force_update:
+                published.append((index * every, sensor.state))
+        return published
+
+    def test_unchanged_readings_are_tracked_only_when_averaging(self):
+        for average, tracked in ((None, False), (115, True)):
+            sensor = self.make_sensor(delta=-1, average=average, update=115)
+            with (
+                self.subTest(average=average),
+                patch.object(denoise, "async_at_start") as at_start,
+                patch.object(denoise, "async_track_state_change_event") as change,
+                patch.object(denoise, "async_track_state_report_event") as report,
+                patch.object(sensor, "async_on_remove"),
+                patch.object(sensor, "async_schedule_update_ha_state"),
+                self.at_time(0),
+            ):
+                asyncio.run(sensor.async_added_to_hass())
+                at_start.call_args.args[1](self.hass)
+                self.assertEqual(report.called, tracked)
+                if tracked:
+                    self.assertEqual(report.call_args, change.call_args)
+
+    def test_repeated_readings_count_in_the_average(self):
+        sensor = self.make_sensor(delta=-1, average=115, update=115)
+        # At 120s the window holds eleven readings of 4 and one of 16.
+        self.assertEqual(self.play(sensor, [4] * 12 + [16]), [(0, 4), (120, 5)])
+
+    def test_no_spike_after_a_quiet_period(self):
+        sensor = self.make_sensor(delta=-1, average=115, update=115)
+        # On at 1850s: four readings of 19 and eight of 3000, then only 3000.
+        self.assertEqual(
+            self.play(sensor, [19] * 185 + [3000] * 30),
+            [(0, 19), (1920, 2006.3), (2040, 3000)],
+        )
+
+    def test_unchanged_average_restarts_the_update_interval(self):
+        sensor = self.make_sensor(delta=-1, average=115, update=115)
+        # The first interval ends at 120s with the same average, the change is at 130s.
+        published = self.play(sensor, [5] * 13 + [6] * 12)
+        self.assertEqual(published, [(0, 5), (240, 6)])
+
+    def test_unchanged_value_without_averaging_keeps_the_interval_due(self):
+        sensor = self.make_sensor(delta=-1, update=115)
+        published = self.play(sensor, [5] * 13 + [6] * 12)
+        self.assertEqual(published, [(0, 5), (130, 6)])
+
+    def test_sensors_with_the_same_source_cadence_publish_in_step(self):
+        rarely_changes = [50 - n // 17 for n in range(720)]
+        often_changes = [5 + n * 7 % 13 if n % 90 > 40 else 5 for n in range(720)]
+        for values in (rarely_changes, often_changes):
+            sensor = self.make_sensor(delta=-1, average=115, update=115)
+            published = self.play(sensor, values)
+            self.assertGreater(len(published), 20)
+            self.assertEqual({elapsed % 120 for elapsed, _ in published}, {0})
+
+    def test_unavailable_is_published_once_when_averaging(self):
+        sensor = self.make_sensor(delta=-1, average=115, update=115)
+        values = [5] * 6 + ["unavailable"] * 30 + [7] * 5
+        self.assertEqual(self.play(sensor, values), [(0, 5), (60, None), (360, 7)])
+
+
+class DenoiseReportedReadingsTests(unittest.IsolatedAsyncioTestCase):
+    """Use Home Assistant's own state events."""
+
+    async def test_home_assistant_reports_unchanged_readings_to_the_average(self):
+        source_id = "sensor.test_source"
+        hass = HomeAssistant(self.enterContext(TemporaryDirectory()))
+        self.addAsyncCleanup(hass.async_stop)
+        hass.set_state(CoreState.running)
+        attributes = {"device_class": "power", "unit_of_measurement": "W"}
+        hass.states.async_set(source_id, "4", attributes)
+        interval = timedelta(seconds=115)
+        sensor = denoise.DenoiseSensor(
+            hass, "Test", None, source_id, -1, 1, interval, interval
+        )
+        with patch.object(sensor, "async_schedule_update_ha_state"):
+            await sensor.async_added_to_hass()
+            for value in ("4", "4", "16"):
+                hass.states.async_set(source_id, value, attributes)
+            await hass.async_block_till_done()
+
+        self.assertEqual([value for _, value in sensor._avg_deque], [4, 4, 4, 16])

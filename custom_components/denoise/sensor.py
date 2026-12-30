@@ -48,7 +48,10 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.config_validation import PLATFORM_SCHEMA
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import async_get_platforms
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_state_report_event,
+)
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.start import async_at_start
 from homeassistant.util.unit_conversion import TemperatureConverter
@@ -263,6 +266,15 @@ class DenoiseSensor(SensorEntity):
                     sensor_state_listener,
                 )
             )
+            if self._average_interval is not None:
+                # Average every reading of the source, including the unchanged ones
+                self.async_on_remove(
+                    async_track_state_report_event(
+                        hass,
+                        [self._src_entity_id],
+                        sensor_state_listener,
+                    )
+                )
             sensor_state_listener(None)
 
         self.async_on_remove(async_at_start(self._hass, sensor_startup))
@@ -378,7 +390,10 @@ class DenoiseSensor(SensorEntity):
             return
 
         # A scan is a fallback after the source has been quiet for one update interval.
-        if time_trigger and now_ts - state.last_updated < self._update_interval:
+        # When averaging, unchanged readings count as activity too.
+        last_reading = (state.last_updated if self._average_interval is None
+            else state.last_reported)
+        if time_trigger and now_ts - last_reading < self._update_interval:
             return
 
         # if not initialised
@@ -412,9 +427,14 @@ class DenoiseSensor(SensorEntity):
                 self._last_value = new_value
                 self._last_update = now_ts
                 self._updated = True
+            elif update_time and self._average_interval is not None:
+                # Same average: nothing to publish, but restart the interval, so that
+                # sensors with the same source cadence and interval publish together
+                self._last_update = now_ts
 
         else:
+            # Unavailable readings are reported repeatedly, publish only the first one
+            self._updated = self._average_interval is None or self._state is not None
             self._last_value = None
             self._state = None
             self._last_update = now_ts
-            self._updated = True
